@@ -36,6 +36,36 @@ float noise2d(vec2 p) {
 	);
 }
 
+// FBM RUOTATO: ELIMINA LA GRIGLIA QUADRATA E CREA VORTICI ORGANICI
+float foam_fbm(vec2 p) {
+	float v = 0.0;
+	float amp = 0.5;
+	mat2 rot = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8));
+	for (int i = 0; i < 4; i ++) {
+		v += amp * noise2d(p);
+		p = rot * p * 2.15;
+		amp *= 0.5;
+	}
+	return v;
+}
+
+// RUMORE CELLULARE VORONOI PER L'EFFETTO BOLLE / PIZZO DELLA SCHIUMA
+float voronoi(vec2 x) {
+	vec2 n = floor(x);
+	vec2 f = fract(x);
+	float min_dist = 1.0;
+	for (int j = -1; j <= 1; j++) {
+		for (int i = -1; i <= 1; i++) {
+			vec2 g = vec2(float(i), float(j));
+			vec2 o = vec2(hash(n + g), hash(n + g + vec2(17.3, 41.9)));
+			vec2 r = g + o - f;
+			float d = dot(r, r);
+			min_dist = min(min_dist, d);
+		}
+	}
+	return sqrt(min_dist);
+}
+
 // MULTI-OTTAVA PER INCRESPATURE NITIDE CALCOLATE PER-PIXEL
 float wave_height_detail(vec2 p, float t, float dist) {
 	float h = 0.0;
@@ -87,24 +117,53 @@ void fragment() {
 	vec2 distorted_uv = SCREEN_UV + world_normal.xz * refraction_strength * refract_mask;
 	vec3 seabed = texture(screen_texture, distorted_uv).rgb;
 
-	// 4. ASSORBIMENTO LAMBERT-BEER (VOLUME VERDE-SMERALDO TRASPARENTE)
+	// 4. ASSORBIMENTO LAMBERT-BEER (ACQUA BASSA = TRASPARENTE PURA SULLA SABBIA)
 	float trasmittance = exp(-water_depth * beer_factor);
 	vec3 water_volume = mix(deep_color, shallow_color, trasmittance);
-	vec3 underwater = mix(water_volume, seabed * mix(vec3(1.0), shallow_color * 2.4, 0.45), trasmittance);
+	vec3 underwater = mix(water_volume, seabed, trasmittance);
 
 	// 5. EFFETTO FRESNEL (TRASPARENTE GUARDANDO IN BASSO, RIFLETTENTE VERSO L'ORIZZONTE)
 	float ndotv = clamp(dot(NORMAL, VIEW), 0.0, 1.0);
 	float fresnel = pow(1.0 - ndotv, 4.5);
 
-	// 5. SCHIUMA SOTTILE LUNGO LA BATTIGLIA
-	float foam_n = noise2d(world_pos.xz * 4.5 + vec2(t * 0.5, t * 0.3));
-	float shore_edge = smoothstep(foam_depth, 0.0, water_depth);
-	float foam_mask = smoothstep(0.35, 0.75, shore_edge * 0.85 + foam_n * shore_edge);
+	// 6. SCHIUMA ORGANICA 3D (ORGANICA WARPING + SPESSORE + RILIEVO)
+	vec2 f_uv = world_pos.xz * 2.2;
+
+	// DOMANI WARPING: DISTORCE LE COORDINATE PER CREARE SCIE E PIZZO NATURALE
+	vec2 warp = vec2(
+		foam_fbm(f_uv + vec2(t * 0.25, -t * 0.15)),
+		foam_fbm(f_uv + vec2(5.2, 1.3) - vec2(t * 0.2, t * 0.25))
+	);
+	float f_main = foam_fbm(f_uv * 1.8 + warp * 1.4);
+	float f_micro = foam_fbm(world_pos.xz * 12.0 + warp * 0.8);
+
+	// DISTURBA LA PROFONDITÀ PER UN BORDO ONDULATO E MORBIDO
+	float d = max(water_depth + (warp.x - 0.5) * 0.18, 0.0);
+
+	// FRONTE SPESSO A RIVA + SCIA RETICOLARE CHE SI DIRADA VERSO IL LARGO
+	float leading_edge = smoothstep(0.12, 0.0, d);
+	float swash_zone = smoothstep(0.55, 0.0, d);
+	float wave_push = sin(d * 18.0 - t * 2.4 + warp.y * 4.0) * 0.5 + 0.5;
+
+	float foam_density = (leading_edge * 0.85 + swash_zone * wave_push * 0.65) * (f_main * 0.75 + f_micro * 0.45);
+	float foam_mask = smoothstep(0.28, 0.62, foam_density);
+
+	// RILIEVO 3D FITTIZIO SULLA SCHIUMA (CALCOLA PENDENZA DELLE DERIVATE SU SCHERMO)
+	float foam_height = foam_mask * (0.5 + 0.5 * f_micro);
+	vec3 foam_bump = normalize(vec3(-dFdx(foam_height) * 6.0, - dFdy(foam_height) * 6.0, 1.0));
+	NORMAL = normalize(mix(NORMAL, normalize(NORMAL + foam_bump * 0.45), foam_mask));
+
+	// COLORE CON PROFONDITÀ: GRIGIO-AZZURRO ALLA BASE, BIANCO ACCESO SULLE CRESTE SPESSE
+	vec3 foam_shadow = vec3(0.52, 0.58, 0.64);
+	vec3 foam_bright = vec3(0.96, 0.97, 0.98);
+	vec3 foam_col = mix(foam_shadow, foam_bright, smoothstep(0.15, 0.75, foam_height));
+
+	float edge_fade = smoothstep(0.0, 0.06, water_depth);
 
 	// COMPOSIZIONE FINALE: LASCIA AL PBR DI GODOT IL RIFLESSO DEL CIELO E DEL SOLE
-	ALBEDO = mix(underwater, foam_color, foam_mask * 0.8);
+	ALBEDO = mix(underwater, foam_col, foam_mask * 0.95);
 	float base_rough = mix(0.22, 0.035, dist_fade);
-	ROUGHNESS = mix(base_rough, 0.45, foam_mask);
+	ROUGHNESS = mix(base_rough, 0.82, foam_mask);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.65, 1.0, fresnel);
+	SPECULAR = mix(mix(0.65, 1.0, fresnel) * edge_fade, 0.2, foam_mask);
 }

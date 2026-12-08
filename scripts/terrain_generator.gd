@@ -1,7 +1,7 @@
 class_name TerrainGenerator
 extends MeshInstance3D
 
-@export var grid_size : int = 120
+@export var grid_size : int = 200
 @export var world_size : float = 160.0
 @export var max_height : float = 5.5
 @export var noise_seed : int = 42
